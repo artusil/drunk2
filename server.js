@@ -474,34 +474,79 @@ async function vpnElevate() {
   try { fs.unlinkSync(marker); } catch { /* не было */ }
 
   const arg = `/c cd /d "${ROOT}" && set "PORT=${PORT}" && node server.js`;
+  const command = `Start-Process -FilePath 'cmd.exe' -ArgumentList '${arg.replace(/'/g, "''")}' -Verb RunAs -PassThru | Out-Null`;
+  console.log('[vpn] elevate: запрос прав администратора…');
+  console.log('[vpn] elevate: PS →', command);
+
   let ps;
+  let psOut = '';
   try {
-    ps = spawn('powershell.exe', ['-NoProfile', '-Command',
-      `Start-Process -FilePath 'cmd.exe' -ArgumentList '${arg.replace(/'/g, "''")}' -Verb RunAs -PassThru | Out-Null`],
-    { windowsHide: true, stdio: 'ignore', detached: true });
+    ps = spawn('powershell.exe', ['-NoProfile', '-Command', command],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   } catch (e) {
+    console.log('[vpn] elevate: spawn failed:', e.message);
     return { error: `не удалось запросить права: ${e.message}` };
   }
-  ps.on('error', () => { /* обработан ниже таймаутом */ });
+  const collect = (d) => { psOut += String(d); if (psOut.length > 2000) psOut = psOut.slice(-2000); };
+  ps.stdout.on('data', collect);
+  ps.stderr.on('data', collect);
+  ps.on('error', (e) => { console.log('[vpn] elevate: powershell error:', e.message); psOut += ` ${e.message}`; });
   ps.unref();
 
   return await new Promise((resolve) => {
     let settled = false;
-    const done = (v) => { if (settled) return; settled = true; clearInterval(iv); clearTimeout(to); resolve(v); };
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(iv);
+      clearTimeout(to);
+      console.log('[vpn] elevate: результат →', JSON.stringify(v));
+      resolve(v);
+    };
     const iv = setInterval(() => {
       try {
         const st = fs.statSync(marker);
         if (Date.now() - st.mtimeMs < 120000) {
+          console.log('[vpn] elevate: новая копия запущена — уступаем порт');
           done({ ok: true, restarting: true });
-          setTimeout(() => process.exit(0), 900);   // отдаём ответ и уступаем порт новой копии
+          setTimeout(() => process.exit(0), 1200);   // отдаём ответ и уступаем порт новой копии
         }
       } catch { /* маркера ещё нет */ }
     }, 400);
     ps.on('exit', (code) => {
-      if (code && code !== 0) done({ cancelled: true, error: 'запрос прав отклонён (UAC)' });
+      console.log('[vpn] elevate: powershell завершён, код', code, '|', psOut.trim().slice(-400));
+      if (code && code !== 0) {
+        done({
+          cancelled: true,
+          error: `Windows отклонила запуск (код ${code})${psOut.trim() ? `: ${psOut.trim().slice(-160)}` : ''}`,
+        });
+      }
     });
-    const to = setTimeout(() => done({ cancelled: true, error: 'права не получены за 45 секунд' }), 45000);
+    const to = setTimeout(() => {
+      done({ cancelled: true, error: 'новая копия панели не поднялась — посмотрите окно консоли или используйте .bat' });
+    }, 30000);
   });
+}
+
+/** Однострочный .bat: запускает панель от имени администратора (UAC один раз).
+ *  Флаг elevated в аргументе гарантирует отсутствие петли, даже если проверка
+ *  прав ОС даст ложный результат. */
+function elevateBatContent() {
+  return [
+    '@echo off',
+    'chcp 65001 >nul',
+    'title MOROZ VPN',
+    'if "%~1"=="elevated" goto run',
+    'powershell -NoProfile -Command "Start-Process -FilePath \'%~f0\' -ArgumentList elevated -Verb RunAs"',
+    'exit /b',
+    ':run',
+    `cd /d "${ROOT}"`,
+    `set "PORT=${PORT}"`,
+    'node server.js',
+    'echo.',
+    'echo Server stopped. Press any key...',
+    'pause >nul',
+  ].join('\r\n');
 }
 
 function parseConfigText(text) {
@@ -581,7 +626,9 @@ async function refreshFromMirror() {
 function loadInitialData() {
   // маркер новой копии процесса (нужен для смены прав на Windows)
   if (IS_WIN) {
-    try { fs.writeFileSync(path.join(DATA_DIR, '.elevated'), String(Date.now())); } catch { /* нет прав на запись — не критично */ }
+    try {
+      fs.writeFileSync(path.join(DATA_DIR, '.elevated'), `pid=${process.pid} ${new Date().toISOString()}`);
+    } catch { /* нет прав на запись — не критично */ }
   }
   // запоминаем исходный IP — после подключения сравним и покажем, что он сменился
   fetchPublicIp().then((ip) => {
@@ -778,7 +825,7 @@ function serveStatic(req, res, urlPath) {
     const ext = path.extname(filePath).toLowerCase();
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+      'Cache-Control': 'no-cache',   // панель обновляется часто — не кэшируем ничего
       'X-Content-Type-Options': 'nosniff',
     });
     res.end(buf);
@@ -858,6 +905,18 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, await vpnElevate());
       return;
     }
+    if (p === '/api/vpn/elevate.bat' && req.method === 'GET') {
+      const body = elevateBatContent();
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': 'attachment; filename="morozy-admin.bat"',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(body);
+      return;
+    }
 
     if (p === '/api/config' && req.method === 'GET') {
       const id = url.searchParams.get('id') || '';
@@ -901,6 +960,25 @@ const server = http.createServer(async (req, res) => {
 });
 
 loadInitialData();
+
+/* Слушаем порт с повторами: при автоповышении прав новая копия стартует,
+   пока старая ещё держит порт — без ретраев она бы упала на EADDRINUSE. */
+let listenAttempt = 0;
+let isListening = false;
+server.on('error', (e) => {
+  if (isListening) { console.error('[morozy] server error:', e.message); return; }
+  if (e.code === 'EADDRINUSE' && listenAttempt < 60) {
+    listenAttempt += 1;
+    if (listenAttempt === 1 || listenAttempt % 10 === 0) {
+      console.log(`[morozy] порт ${PORT} занят — ждём и пробуем (${listenAttempt}/60)…`);
+    }
+    setTimeout(() => { server.listen(PORT, '0.0.0.0'); }, 500);
+  } else {
+    console.error('[morozy] не удалось слушать порт:', e.message);
+    process.exit(1);
+  }
+});
 server.listen(PORT, '0.0.0.0', () => {
+  isListening = true;
   console.log(`[morozy] http://0.0.0.0:${PORT}`);
 });

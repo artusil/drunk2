@@ -680,6 +680,7 @@ function showActionBlock(kind, data = {}) {
   const secondary = $('#ab-secondary');
   block.hidden = false;
   secondary.hidden = false;
+  secondary.textContent = 'Скачать .ovpn вручную';   // сброс прошлой надписи
   cmd.hidden = true;
   primary.disabled = false;
 
@@ -687,18 +688,21 @@ function showActionBlock(kind, data = {}) {
     const win = data.platform === 'win32' || S.vpn.platform === 'win32';
     title.textContent = win ? 'Нужны права администратора' : 'Нужны права root';
     text.textContent = win
-      ? 'Создание сетевого туннеля и маршрутов — привилегия Windows. Панель перезапустится с нужными правами: появится вопрос системы, нажмите «Да».'
+      ? 'Создание сетевого туннеля и маршрутов — привилегия Windows. Нажмите кнопку ниже и подтвердите вопрос («Да»). Если вопрос не появился — учётная запись, скорее всего, не администратор; тогда скачайте .bat и запустите его от имени администратора вручную.'
       : 'Туннель создаётся с правами root. Остановите панель и запустите её заново: sudo node server.js';
     if (win) {
       primary.hidden = false;
       primary.textContent = 'Перезапустить от администратора';
       primary.dataset.act = 'admin';
+      secondary.hidden = false;
+      secondary.textContent = 'Скачать .bat вместо авто-запуска';
+      secondary.dataset.act = 'bat';
     } else {
       primary.hidden = true;
       cmd.hidden = false;
       cmdText.textContent = 'sudo node server.js';
+      secondary.hidden = true;
     }
-    secondary.dataset.act = 'dl';
     return;
   }
 
@@ -725,6 +729,12 @@ function showActionBlock(kind, data = {}) {
       primary.hidden = false;
       primary.textContent = 'Перезапустить от администратора';
       primary.dataset.act = 'admin';
+      secondary.hidden = false;
+      secondary.textContent = 'Скачать .bat вместо авто-запуска';
+      secondary.dataset.act = 'bat';
+      cmd.hidden = false;
+      cmdText.textContent = data.winget || 'winget install -e --id OpenVPN.OpenVPN';
+      return;
     } else if (win) {
       primary.hidden = false;
       primary.textContent = 'Установить OpenVPN';
@@ -743,23 +753,46 @@ function showActionBlock(kind, data = {}) {
 async function actionPrimary(btn) {
   const el = btn && btn.dataset ? btn : $('#ab-primary');
   const act = el.dataset.act;
+  if (act === 'bat') {
+    const a = document.createElement('a');
+    a.href = '/api/vpn/elevate.bat';
+    a.download = 'morozy-admin.bat';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast('Файл скачан. Сначала закройте старое окно консоли сервера, затем запустите morozy-admin.bat двойным щелчком.', 'ok', 9000);
+    return;
+  }
   if (act === 'admin') {
-    toast('Запрашиваем права администратора… ответьте «Да»', 'info');
+    toast('Запрашиваем права администратора… ответьте «Да» в вопросе Windows', 'info');
+    setState('work', 'ПЕРЕЗАПУСК', 'Ответьте «Да» в вопросе Windows — панель перезапустится с правами и продолжит подключение…');
     try {
       const r = await postJSON('/api/vpn/elevate', {});
-      if (r.already) { hideActionBlock(); return; }
-      if (r.cancelled || r.error) { toast(r.error || 'Права не получены', 'err', 6000); return; }
+      if (r.already) { hideActionBlock(); refreshPowerState(); return; }
+      if (r.cancelled || r.error) {
+        const msg = r.error || 'Права не получены';
+        setState('off', 'НЕ ПОЛУЧИЛОСЬ', `${msg}. Попробуйте ещё раз или скачайте .bat — запустите его от имени администратора.`);
+        toast(msg, 'err', 8000);
+        return;
+      }
       if (r.restarting) {
         $('#ab-primary').disabled = true;
         $('#ab-primary').textContent = 'Перезапускаемся…';
-        await sleep(2600);                       // старая копия отдаёт порт
+        await sleep(3000);                       // старая копия отдаёт порт
         const up = await waitForServer();
-        if (!up) { toast('Панель не поднялась после перезапуска', 'err'); return; }
+        if (!up) {
+          setState('off', 'НЕ ПОЛУЧИЛОСЬ', 'Панель не поднялась после перезапуска — запустите morozy-admin.bat от администратора вручную.');
+          toast('Панель не поднялась после перезапуска', 'err', 8000);
+          return;
+        }
         await pollVpnStatus();
         hideActionBlock();
         await resumePending();
       }
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      setState('off', 'НЕ ПОЛУЧИЛОСЬ', `${e.message}. Попробуйте ещё раз или скачайте .bat.`);
+      toast(e.message, 'err');
+    }
     return;
   }
   if (act === 'install') {
