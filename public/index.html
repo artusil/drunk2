@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="ru" data-theme="ny">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>МОРОЗ — публичные VPN-линии</title>
+<meta name="description" content="Красивая панель публичных бесплатных VPN-линий: живая проверка, реальные конфиги OpenVPN, новогодняя тема.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l11 4v9c0 7-4.6 11.8-11 15C9.6 26.8 5 22 5 15V6l11-4z' fill='%230e1730' stroke='%23f2c14e' stroke-width='2'/%3E%3Cpath d='M16 9v14M10.2 12.5l11.6 7M21.8 12.5l-11.6 7' stroke='%237fd4ff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/unbounded.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/manrope.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+
+<canvas id="snow" aria-hidden="true"></canvas>
+
+<!-- гирлянда над шапкой -->
+<div class="garland" id="garland" aria-hidden="true">
+  <svg viewBox="0 0 1200 46" preserveAspectRatio="none">
+    <path id="garland-path" d="M-10,10 Q75,40 150,10 T310,10 T470,10 T630,10 T790,10 T950,10 T1110,10 T1270,10"
+          fill="none" stroke="rgba(255,255,255,.16)" stroke-width="2"/>
+  </svg>
+  <div class="bulbs" id="bulbs"></div>
+</div>
+
+<header class="site-head">
+  <a class="brand" href="/">
+    <span class="brand-mark">
+      <svg viewBox="0 0 32 32" class="brand-svg" aria-hidden="true">
+        <path class="draw" d="M16 2l11 4v9c0 7-4.6 11.8-11 15C9.6 26.8 5 22 5 15V6l11-4z"/>
+        <path class="draw flake" d="M16 9.5v13M10.4 12.7l11.2 6.6M21.6 12.7l-11.2 6.6"/>
+      </svg>
+    </span>
+    <span class="brand-text">
+      <span class="brand-name">МОРОЗ</span>
+      <span class="brand-tag">публичные VPN-линии</span>
+    </span>
+  </a>
+
+  <div class="head-right">
+    <div class="countdown" id="countdown" title="Обратный отсчёт">
+      <svg class="ic ic-tree" aria-hidden="true"><use href="#i-tree"/></svg>
+      <span class="cd-label">до Нового года</span>
+      <b id="cd-value">—</b>
+    </div>
+    <button class="icon-btn" id="theme-toggle" type="button" aria-label="Переключить тему" title="Новогодняя / классическая тема">
+      <svg class="ic ic-snow" aria-hidden="true"><use href="#i-snowflake"/></svg>
+      <svg class="ic ic-moon" aria-hidden="true"><use href="#i-moon"/></svg>
+    </button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ─────────── панель состояния ─────────── -->
+  <aside class="panel status-panel">
+    <div class="panel-cap">
+      <span class="label">Состояние</span>
+      <span class="status-dot" id="status-dot" data-state="off"></span>
+    </div>
+
+    <div class="state-block">
+      <div class="state-title" id="state-title">ОФФЛАЙН</div>
+      <div class="state-sub" id="state-sub">Нажмите кнопку — подберём живую линию, проверим её и выдадим конфиг&nbsp;.ovpn</div>
+    </div>
+
+    <div class="power-wrap">
+      <button class="power" id="power" type="button" aria-label="Подобрать и проверить линию">
+        <svg class="power-progress" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="track" cx="60" cy="60" r="54"/>
+          <circle class="bar" cx="60" cy="60" r="54"/>
+        </svg>
+        <span class="power-core">
+          <svg class="ic" aria-hidden="true"><use href="#i-power"/></svg>
+        </span>
+      </button>
+    </div>
+
+    <ol class="steps" id="steps">
+      <li data-step="pick"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Подбор линии</span></li>
+      <li data-step="check"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Проверка линии</span></li>
+      <li data-step="pack"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Сборка конфига</span></li>
+      <li data-step="give"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Выдача .ovpn</span></li>
+    </ol>
+
+    <div class="picked" id="picked">
+      <div class="picked-empty" id="picked-empty">Линия не выбрана</div>
+      <div class="picked-card" id="picked-card" hidden>
+        <span class="picked-flag" id="pk-flag">🏳</span>
+        <span class="picked-main">
+          <span class="picked-country" id="pk-country">—</span>
+          <span class="picked-ip" id="pk-ip">—</span>
+        </span>
+        <span class="picked-meta">
+          <span class="proto-chip" id="pk-proto">—</span>
+          <span class="ping-pill" id="pk-ping">—</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="status-actions">
+      <button class="btn ghost" id="btn-download" type="button" disabled>
+        <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>Скачать .ovpn
+      </button>
+      <button class="btn ghost" id="btn-guide" type="button">
+        <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>Инструкция
+      </button>
+    </div>
+
+    <div class="mini-stats" id="mini-stats">
+      <div class="stat"><b id="st-servers">…</b><span>линий</span></div>
+      <div class="stat"><b id="st-countries">…</b><span>стран</span></div>
+      <div class="stat"><b id="st-updated">…</b><span id="st-updated-label">обновлено</span></div>
+    </div>
+  </aside>
+
+  <!-- ─────────── список линий ─────────── -->
+  <section class="panel list-panel">
+    <div class="list-head">
+      <div class="list-title">
+        <h2>Линии</h2>
+        <span class="list-sub" id="list-sub">загружаем данные…</span>
+      </div>
+
+      <div class="list-tools">
+        <label class="search">
+          <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+          <input id="q" type="search" placeholder="Страна, IP или хост…" autocomplete="off">
+        </label>
+
+        <select id="f-country" class="select" aria-label="Страна">
+          <option value="">Все страны</option>
+        </select>
+
+        <div class="chips" id="f-proto" role="group" aria-label="Протокол">
+          <button class="chip on" type="button" data-v="all">Все</button>
+          <button class="chip" type="button" data-v="udp">UDP</button>
+          <button class="chip" type="button" data-v="tcp443">TCP&nbsp;443</button>
+          <button class="chip" type="button" data-v="tcp">TCP</button>
+        </div>
+
+        <select id="sort" class="select" aria-label="Сортировка">
+          <option value="ping">По пингу</option>
+          <option value="speed">По скорости</option>
+          <option value="sessions">По сессиям</option>
+          <option value="country">По стране</option>
+        </select>
+
+        <button class="btn ghost sm" id="btn-probe-all" type="button">
+          <svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg>Проверить все
+        </button>
+      </div>
+    </div>
+
+    <div class="probe-progress" id="probe-progress" hidden>
+      <div class="bar"><i id="probe-bar"></i></div>
+      <span id="probe-label">0 / 0</span>
+    </div>
+
+    <div class="table" role="table" aria-label="Список VPN-линий">
+      <div class="thead" role="row">
+        <span role="columnheader">Страна</span>
+        <span role="columnheader">Протокол</span>
+        <span role="columnheader" class="num">Сессии</span>
+        <span role="columnheader" class="num">Скорость</span>
+        <span role="columnheader" class="num" title="Живой замер RTT, если сеть панели позволяет прямые соединения; иначе — данные мониторинга VPN Gate">Пинг, мс</span>
+        <span role="columnheader" class="act"></span>
+      </div>
+      <div class="tbody" id="rows" role="rowgroup"></div>
+    </div>
+
+    <div class="list-foot">
+      Пунктирный пинг — данные мониторинга VPN&nbsp;Gate (обновляются вместе со списком),
+      ваш реальный пинг может отличаться. <span id="foot-probe-note"></span>
+      Все серверы публичные и бесплатные.
+    </div>
+  </section>
+</main>
+
+<footer class="site-foot">
+  <div class="tree-wrap" aria-hidden="true">
+    <svg class="tree" viewBox="0 0 90 110">
+      <path class="tree-body" d="M45 6 L62 34 H53 L70 62 H58 L78 92 H12 L32 62 H20 L37 34 H28 Z"/>
+      <rect class="tree-trunk" x="40" y="92" width="10" height="12" rx="2"/>
+      <g class="tree-lights">
+        <circle cx="45" cy="24" r="3" style="--d:0s"/>
+        <circle cx="38" cy="44" r="3" style="--d:.5s"/>
+        <circle cx="55" cy="50" r="3" style="--d:1s"/>
+        <circle cx="30" cy="72" r="3" style="--d:1.5s"/>
+        <circle cx="62" cy="76" r="3" style="--d:2s"/>
+        <circle cx="46" cy="84" r="3" style="--d:2.5s"/>
+        <circle cx="24" cy="86" r="3" style="--d:.8s"/>
+        <circle cx="68" cy="88" r="3" style="--d:1.8s"/>
+      </g>
+      <path class="tree-star" d="M45 0l1.8 3.7 4.1.6-3 2.9.7 4.1L45 9.4l-3.6 1.9.7-4.1-3-2.9 4.1-.6z"/>
+    </svg>
+  </div>
+  <div class="foot-text">
+    <p><b>МОРОЗ</b> — витрина публичных бесплатных VPN-линий. Данные берутся из зеркала
+      <a href="https://github.com/GeorgeXie2333/vpngate-list-mirror" target="_blank" rel="noopener">VPN&nbsp;Gate</a>
+      (проект Университета Цукубы) и обновляются каждые 30&nbsp;минут.</p>
+    <p class="muted">Конфиги OpenVPN настоящие: скачайте <code>.ovpn</code> и импортируйте в клиент.
+      Публичные линии не предназначены для чувствительных данных. Шрифты Unbounded и Manrope — OFL.</p>
+  </div>
+</footer>
+
+<canvas id="fx" aria-hidden="true"></canvas>
+
+<!-- ─────────── модалка с инструкцией ─────────── -->
+<div class="modal" id="modal" hidden>
+  <div class="backdrop" data-close></div>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="sheet-head">
+      <h3 id="guide-title">Подключение за 3 шага</h3>
+      <button class="icon-btn" data-close type="button" aria-label="Закрыть">
+        <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </div>
+    <div class="tabs" id="guide-tabs" role="tablist">
+      <button class="tab on" data-os="win" role="tab">Windows</button>
+      <button class="tab" data-os="mac" role="tab">macOS</button>
+      <button class="tab" data-os="android" role="tab">Android</button>
+      <button class="tab" data-os="ios" role="tab">iOS</button>
+      <button class="tab" data-os="linux" role="tab">Linux</button>
+    </div>
+    <div class="guide-body" id="guide-body"></div>
+    <div class="sheet-foot">
+      <button class="btn gold" id="guide-dl" type="button">
+        <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>Скачать конфиг ещё раз
+      </button>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<!-- ─────────── спрайт иконок ─────────── -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-snowflake" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+        <path d="M12 2.5v19M3.77 7.25l16.46 9.5M20.23 7.25L3.77 16.75"/>
+        <path d="M9.4 4.6L12 7.1l2.6-2.5M9.4 19.4L12 16.9l2.6 2.5"/>
+        <path d="M4.4 10.7l.6 3.4 3.3.9M19.6 13.3l-.6-3.4-3.3-.9"/>
+        <path d="M6.9 5.1l2.5 2.6.1 3.4M17.1 18.9l-2.5-2.6-.1-3.4"/>
+      </g>
+    </symbol>
+    <symbol id="i-power" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+        <path d="M12 3v8.5"/>
+        <path d="M6.7 6.8a7.5 7.5 0 1 0 10.6 0"/>
+      </g>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/>
+      </g>
+    </symbol>
+    <symbol id="i-star" viewBox="0 0 24 24">
+      <path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.3 1.2 6.1L12 17.1l-5.5 2.9 1.2-6.1-4.5-4.3 6.1-.8z"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-download" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3.5v11M7.5 10.5L12 15l4.5-4.5M4.5 19.5h15"/>
+      </g>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="M4.5 12.5l5 5 10.5-11.5" fill="none" stroke="currentColor" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-x" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+        <path d="M6 6l12 12M18 6L6 18"/>
+      </g>
+    </symbol>
+    <symbol id="i-users" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+        <circle cx="9" cy="8.2" r="3.4"/>
+        <path d="M3.5 19.5c.6-3.3 2.8-5.2 5.5-5.2s4.9 1.9 5.5 5.2"/>
+        <path d="M15.5 5.6a3.4 3.4 0 0 1 0 5.2M17.3 14.9c1.9.7 3.2 2.4 3.6 4.6"/>
+      </g>
+    </symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24">
+      <path d="M13.2 2.5L5.5 13.6h5.4L10 21.5l8.4-11.6h-5.6z" fill="none" stroke="currentColor"
+            stroke-width="1.7" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M19.6 12a7.6 7.6 0 1 1-2.2-5.4"/>
+        <path d="M19.8 3.8v4.6h-4.6"/>
+      </g>
+    </symbol>
+    <symbol id="i-book" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 5.2A2.2 2.2 0 0 1 6.2 3H20v13.4H6.2A2.2 2.2 0 0 0 4 18.6z"/>
+        <path d="M4 18.6a2.2 2.2 0 0 1 2.2-2.2H20v4.6H6.2A2.2 2.2 0 0 1 4 18.6z"/>
+        <path d="M8 7.5h8M8 10.8h5.5"/>
+      </g>
+    </symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24">
+      <path d="M20.4 14.6A8.6 8.6 0 1 1 9.4 3.6a7 7 0 0 0 11 11z" fill="none" stroke="currentColor"
+            stroke-width="1.8" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-tree" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M12 2.5l4.2 6.4h-2.4l4 6.2h-3l4.3 6.4H4.9l4.3-6.4h-3l4-6.2H7.8z"/>
+        <path d="M12 21.5v-2"/>
+      </g>
+    </symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+        <circle cx="12" cy="12" r="8.5"/>
+        <path d="M3.5 12h17M12 3.5c2.6 2.3 3.9 5.1 3.9 8.5s-1.3 6.2-3.9 8.5c-2.6-2.3-3.9-5.1-3.9-8.5S9.4 5.8 12 3.5z"/>
+      </g>
+    </symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <circle cx="12" cy="12" r="8.5"/><path d="M12 7.2V12l3.2 2.2"/>
+      </g>
+    </symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M13.5 4.5H19.5V10.5M19.5 4.5L11 13"/>
+        <path d="M18 14.5v4a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6h4"/>
+      </g>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="M12 2.5l7.5 2.8v6.2c0 4.9-3.2 8.2-7.5 10.5-4.3-2.3-7.5-5.6-7.5-10.5V5.3z"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+      <path d="M8.8 11.8l2.2 2.2 4.2-4.6" fill="none" stroke="currentColor" stroke-width="1.7"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+  </defs>
+</svg>
+
+<script src="/js/app.js" defer></script>
+</body>
+</html>
