@@ -14,6 +14,7 @@ const S = {
   selected: null,
   busy: false,
   probe: { available: false, reason: '' },
+  vpn: { state: 'idle', platform: null, elevated: false, client: { found: false } },
   filters: { q: '', country: '', proto: 'all', sort: 'ping' },
   favs: new Set(JSON.parse(localStorage.getItem('morozy.favs') || '[]')),
   meta: { source: 'snapshot', updated_at: null, count: 0 },
@@ -522,6 +523,285 @@ async function autoProbeTop(n = 12) {
   } catch { /* тихо: список и так работает на данных зеркала */ }
 }
 
+/* ───────────────────────── состояние VPN-подключения ───────────────────────── */
+async function postJSON(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body || {}),
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+function fmtUptime(sec) {
+  if (sec == null) return '—';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? `${h} ч ` : '') + `${String(m).padStart(2, '0')} мин ${String(s).padStart(2, '0')} с`;
+}
+
+function fmtBytes(b) {
+  if (!b) return '0 КБ';
+  if (b < 1024) return `${b} Б`;
+  if (b < 1048576) return `${(b / 1024).toFixed(0)} КБ`;
+  if (b < 1073741824) return `${(b / 1048576).toFixed(1)} МБ`;
+  return `${(b / 1073741824).toFixed(2)} ГБ`;
+}
+
+function updateTunnelCard() {
+  const v = S.vpn;
+  const exit = $('#tc-exit');
+  if (v.exit_ip) {
+    exit.textContent = v.exit_changed ? v.exit_ip : `${v.exit_ip} · не изменился`;
+    exit.title = v.exit_changed
+      ? 'IP сменился — трафик идёт через VPN'
+      : 'IP не изменился: возможно, только часть трафика через туннель (split-tunnel)';
+  } else exit.textContent = '—';
+  $('#tc-tun').textContent = v.tunnel_ip || v.remote_ip || '—';
+  const extra = v._at ? Math.floor((Date.now() - v._at) / 1000) : 0;
+  $('#tc-uptime').textContent = fmtUptime(
+    v.state === 'connected' && v.uptime_s != null ? v.uptime_s + extra : null);
+  $('#tc-bytes').textContent = `${fmtBytes(v.rx)} ↓ / ${fmtBytes(v.tx)} ↑`;
+}
+
+function renderConnected(celebrate) {
+  const power = $('#power');
+  power.classList.remove('working');
+  power.classList.add('ready');
+  power.title = 'Отключить VPN';
+  const srv = S.vpn.server;
+  const where = srv ? `${srv.country} · ${srv.ip}` : '';
+  const ipNote = S.vpn.exit_changed && S.vpn.exit_ip
+    ? `выходной IP сменился на <b>${S.vpn.exit_ip}</b>`
+    : S.vpn.tunnel_ip ? `адрес туннеля <b>${S.vpn.tunnel_ip}</b>` : '';
+  setState('ready', 'ПОДКЛЮЧЕНО',
+    `Туннель активен${where ? ` — ${where}` : ''}${ipNote ? ` · ${ipNote}` : ''}. Нажмите кнопку, чтобы отключиться.`);
+  $('#tunnel-card').hidden = false;
+  updateTunnelCard();
+  $$('#steps li').forEach((li) => { li.classList.remove('active', 'fail'); li.classList.add('done'); });
+  setProgress(1);
+  if (celebrate) {
+    confettiBurst(power.getBoundingClientRect().left + power.offsetWidth / 2,
+      power.getBoundingClientRect().top + power.offsetHeight / 2);
+    toast('VPN подключён — туннель поднят', 'ok');
+  }
+}
+
+function goOffline(sub) {
+  const power = $('#power');
+  power.classList.remove('working', 'ready');
+  power.title = '';
+  $('#tunnel-card').hidden = true;
+  resetSteps();
+  setState('off', 'ОФФЛАЙН', sub || 'Нажмите кнопку — подберём живую линию, проверим её и поднимем настоящий туннель');
+}
+
+function refreshPowerState() {
+  if (S.vpn.state === 'connected') renderConnected(false);
+}
+
+async function pollVpnStatus() {
+  try {
+    const r = await fetch('/api/vpn/status', { cache: 'no-store' });
+    if (!r.ok) return;
+    const v = await r.json();
+    v._at = Date.now();
+    const prev = S.vpn.state;
+    S.vpn = v;
+    if (prev === v.state) {
+      if (v.state === 'connected') updateTunnelCard();
+      return;
+    }
+    /* переходы состояния, которые случаются вне флоу */
+    if (v.state === 'connected' && !S.busy) renderConnected(false);
+    if (prev === 'connected' && v.state === 'idle' && !S.busy) {
+      goOffline('Соединение закрыто. Нажмите кнопку, чтобы подключиться снова.');
+    }
+    if (v.state === 'error' && !S.busy) {
+      goOffline(`Ошибка туннеля: ${v.error || 'подробности в логе'}`);
+      toast(v.error || 'Туннель упал', 'err', 6000);
+      const tail = (v.log_tail || []).filter((l) => /error|fatal|failed/i.test(l)).pop();
+      if (tail) toast(`лог: ${tail.slice(0, 160)}`, 'info', 8000);
+    }
+    if (prev === 'installing' && v.state === 'idle' && v.client?.found) {
+      toast('OpenVPN установлен — подключаем линию…', 'ok');
+      resumePending();
+    }
+  } catch { /* сервер перезапускается — молчим */ }
+}
+
+async function waitForVpn(targets, timeoutMs = 45000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (targets.includes(S.vpn.state)) return S.vpn.state;
+    await pollVpnStatus();
+    if (targets.includes(S.vpn.state)) return S.vpn.state;
+    await sleep(700);
+  }
+  return S.vpn.state;
+}
+
+async function waitForServer(timeoutMs = 40000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    try {
+      const r = await fetch('/api/health', { cache: 'no-store' });
+      if (r.ok) return true;
+    } catch { /* сервер ещё не поднялся */ }
+    await sleep(600);
+  }
+  return false;
+}
+
+function savePending(id) { try { localStorage.setItem('morozy.pending', id); } catch { /* приватный режим */ } }
+function clearPending() { try { localStorage.removeItem('morozy.pending'); } catch { /* приватный режим */ } }
+
+async function resumePending() {
+  let id = null;
+  try { id = localStorage.getItem('morozy.pending'); } catch { /* нет доступа */ }
+  if (!id) return;
+  clearPending();
+  if (!S.servers.find((s) => s.id === id)) return;
+  selectServer(id, { probeNow: false });
+  await sleep(500);
+  powerFlow();
+}
+
+/* ───────────────────────── блок действий (установка / права) ───────────────────────── */
+function hideActionBlock() { $('#action-block').hidden = true; }
+
+function showActionBlock(kind, data = {}) {
+  const block = $('#action-block');
+  const title = $('#ab-title');
+  const text = $('#ab-text');
+  const cmd = $('#ab-cmd');
+  const cmdText = $('#ab-cmd-text');
+  const primary = $('#ab-primary');
+  const secondary = $('#ab-secondary');
+  block.hidden = false;
+  secondary.hidden = false;
+  cmd.hidden = true;
+  primary.disabled = false;
+
+  if (kind === 'admin') {
+    const win = data.platform === 'win32' || S.vpn.platform === 'win32';
+    title.textContent = win ? 'Нужны права администратора' : 'Нужны права root';
+    text.textContent = win
+      ? 'Создание сетевого туннеля и маршрутов — привилегия Windows. Панель перезапустится с нужными правами: появится вопрос системы, нажмите «Да».'
+      : 'Туннель создаётся с правами root. Остановите панель и запустите её заново: sudo node server.js';
+    if (win) {
+      primary.hidden = false;
+      primary.textContent = 'Перезапустить от администратора';
+      primary.dataset.act = 'admin';
+    } else {
+      primary.hidden = true;
+      cmd.hidden = false;
+      cmdText.textContent = 'sudo node server.js';
+    }
+    secondary.dataset.act = 'dl';
+    return;
+  }
+
+  if (kind === 'install' || kind === 'installing') {
+    const win = data.platform === 'win32' || S.vpn.platform === 'win32';
+    const elevated = data.elevated ?? S.vpn.elevated;
+    if (kind === 'installing') {
+      title.textContent = 'Устанавливаем OpenVPN…';
+      text.textContent = 'Идёт официальная установка клиента — это займёт около минуты. Панель сама продолжит подключение.';
+      primary.hidden = false;
+      primary.disabled = true;
+      primary.textContent = 'Идёт установка…';
+      primary.dataset.act = 'noop';
+      secondary.hidden = true;
+      return;
+    }
+    title.textContent = win ? 'Один раз — и VPN работает' : 'Нужен клиент OpenVPN';
+    text.textContent = win
+      ? (elevated
+          ? 'Панель сама скачает официальный клиент и сразу подключит выбранную линию. Нужно лишь подтвердить установку.'
+          : 'Сначала нужны права администратора — для установки и для самого туннеля. Нажмите кнопку и подтвердите вопрос Windows.')
+      : 'На этом компьютере нет OpenVPN. Установите его командой ниже и нажмите кнопку питания ещё раз. (В превью-песочнице туннель запустить нельзя.)';
+    if (win && !elevated) {
+      primary.hidden = false;
+      primary.textContent = 'Перезапустить от администратора';
+      primary.dataset.act = 'admin';
+    } else if (win) {
+      primary.hidden = false;
+      primary.textContent = 'Установить OpenVPN';
+      primary.dataset.act = 'install';
+    } else {
+      primary.hidden = true;
+    }
+    cmd.hidden = false;
+    cmdText.textContent = win ? (data.winget || 'winget install -e --id OpenVPN.OpenVPN') : (data.apt || 'sudo apt install openvpn');
+    secondary.dataset.act = 'dl';
+    return;
+  }
+  block.hidden = true;
+}
+
+async function actionPrimary(btn) {
+  const el = btn && btn.dataset ? btn : $('#ab-primary');
+  const act = el.dataset.act;
+  if (act === 'admin') {
+    toast('Запрашиваем права администратора… ответьте «Да»', 'info');
+    try {
+      const r = await postJSON('/api/vpn/elevate', {});
+      if (r.already) { hideActionBlock(); return; }
+      if (r.cancelled || r.error) { toast(r.error || 'Права не получены', 'err', 6000); return; }
+      if (r.restarting) {
+        $('#ab-primary').disabled = true;
+        $('#ab-primary').textContent = 'Перезапускаемся…';
+        await sleep(2600);                       // старая копия отдаёт порт
+        const up = await waitForServer();
+        if (!up) { toast('Панель не поднялась после перезапуска', 'err'); return; }
+        await pollVpnStatus();
+        hideActionBlock();
+        await resumePending();
+      }
+    } catch (e) { toast(e.message, 'err'); }
+    return;
+  }
+  if (act === 'install') {
+    $('#ab-primary').disabled = true;
+    $('#ab-primary').textContent = 'Идёт установка…';
+    try {
+      const r = await postJSON('/api/vpn/install', {});
+      if (r.need_admin) { showActionBlock('admin'); return; }
+      if (r.error) { toast(r.error, 'err', 6000); showActionBlock('install', { platform: 'win32', elevated: true }); return; }
+      if (r.already) { hideActionBlock(); await resumePending(); return; }
+      S.vpn.state = 'installing';            // не даём поллингу решить, что уже всё стоит
+      showActionBlock('installing');
+      const fin = await waitForVpn(['idle', 'error'], 200000);
+      if (fin === 'error') { toast(S.vpn.error || 'Установка не удалась', 'err', 7000); showActionBlock('install', { platform: 'win32', elevated: true }); return; }
+      toast('OpenVPN установлен', 'ok');
+      await resumePending();
+    } catch (e) { toast(e.message, 'err'); }
+    return;
+  }
+  if (act === 'dl') { downloadSelected(); }
+}
+
+async function disconnectFlow() {
+  if (S.busy) return;
+  S.busy = true;
+  const power = $('#power');
+  power.disabled = true;
+  setState('work', 'ОТКЛЮЧЕНИЕ', 'Останавливаем туннель…');
+  try {
+    await postJSON('/api/vpn/disconnect', {});
+    await waitForVpn(['idle'], 9000);
+    goOffline('Отключено. Нажмите кнопку, чтобы подключиться снова.');
+    toast('VPN отключён', 'ok');
+  } catch (e) {
+    toast(e.message, 'err');
+    refreshPowerState();
+  } finally {
+    S.busy = false;
+    power.disabled = false;
+  }
+}
+
 /* ───────────────────────── скачивание конфига ───────────────────────── */
 async function downloadConfig(id) {
   const srv = S.servers.find((x) => x.id === id);
@@ -576,28 +856,30 @@ async function pickBestCandidate(exclude = new Set()) {
 
 async function powerFlow() {
   if (S.busy) return;
+  if (S.vpn.state === 'connected') { await disconnectFlow(); return; }
+  if (S.vpn.state === 'connecting' || S.vpn.state === 'installing') return;
   S.busy = true;
   const power = $('#power');
   power.disabled = true;
   power.classList.remove('ready');
   power.classList.add('working');
   resetSteps();
+  hideActionBlock();
+  $('#tunnel-card').hidden = true;
   setState('work', 'ПОДБОР ЛИНИИ', 'Ищем живую линию рядом с вами…');
 
   const failed = new Set();
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      /* шаг 1 — подбор */
+      /* 1 — подбор линии */
       markStep('pick', 'active');
       let srv = S.servers.find((x) => x.id === S.selected);
-      let viaSource = false;
 
       if (srv && attempt === 0) {
-        // проверяем выбранную пользователем линию (если сеть честная)
         if (srv.proto === 'tcp' && S.probe.available) {
           const r = await probe([srv.id]);
           if (r && !r[srv.id]?.alive) { failed.add(srv.id); srv = null; }
-        } else if (srv.proto === 'udp') viaSource = true;
+        }
       } else {
         srv = null;
       }
@@ -607,7 +889,6 @@ async function powerFlow() {
         const pick = await pickBestCandidate(failed);
         if (!pick) throw new Error('Ни одна линия не ответила — попробуйте позже');
         srv = pick.srv;
-        viaSource = pick.viaSource;
       }
       S.selected = srv.id;
       renderPicked();
@@ -615,16 +896,12 @@ async function powerFlow() {
       markStep('pick', 'done');
       setProgress(0.25);
 
-      /* шаг 2 — проверка: живое соединение, если сеть честная; иначе —
-         по-настоящему проверяем сам конфиг (sha256 из зеркала) */
+      /* 2 — проверка линии: живая, если сеть честная; иначе — sha256 конфига */
       markStep('check', 'active');
-      let checkNote = '';
-      let lastMs = null;
       if (S.probe.available && srv.proto === 'tcp') {
         setState('work', 'ПРОВЕРКА ЛИНИИ', `Открываем соединение с ${srv.country}…`);
         const r = await probe([srv.id]);
         const alive = r ? !!r[srv.id]?.alive : true;
-        lastMs = r && r[srv.id] ? r[srv.id].ms ?? null : null;
         updateRowPing(srv.id);
         renderPicked();
         if (alive === false) {
@@ -632,11 +909,10 @@ async function powerFlow() {
           failed.add(srv.id);
           setState('work', 'ЛИНИЯ МЁРТВА', 'Порт не отвечает — пробуем соседнюю…');
           await sleep(450);
-          continue; // снова подбор
+          continue;
         }
-        checkNote = lastMs != null ? `соединение подтверждено · ${lastMs} мс` : 'соединение подтверждено';
       } else {
-        setState('work', 'ПРОВЕРКА КОНФИГА', 'Сверяем sha256 и параметры линии…');
+        setState('work', 'ПРОВЕРКА ЛИНИИ', 'Сверяем конфиг с эталоном зеркала…');
         const v = await fetch(`/api/verify?id=${encodeURIComponent(srv.id)}`).then((x) => x.json())
           .catch(() => ({ ok: false }));
         if (!v.ok) {
@@ -646,58 +922,62 @@ async function powerFlow() {
           await sleep(450);
           continue;
         }
-        checkNote = `конфиг проверен по sha256 (${v.sha16}…)`;
         renderPicked();
       }
       markStep('check', 'done');
       setProgress(0.5);
 
-      /* шаг 3 — сборка конфига */
-      setState('work', 'СБОРКА КОНФИГА', 'Забираем настоящий .ovpn у зеркала…');
-      markStep('pack', 'active');
-      const res = await fetch(`/api/config?id=${encodeURIComponent(srv.id)}`);
-      if (!res.ok) throw new Error('конфиг недоступен');
-      const blob = await res.blob();
-      const cd = res.headers.get('Content-Disposition') || '';
-      const mm = cd.match(/filename="([^"]+)"/);
-      const filename = mm ? mm[1] : `morozy-${srv.cc.toLowerCase()}-${srv.ip}.ovpn`;
-      markStep('pack', 'done');
-      setProgress(0.75);
+      /* 3 — клиент OpenVPN и запуск туннеля */
+      markStep('client', 'active');
+      setState('work', 'ПОДКЛЮЧЕНИЕ', `Запускаем туннель на линии ${srv.country}…`);
+      const r = await postJSON('/api/vpn/connect', { id: srv.id });
 
-      /* шаг 4 — выдача */
-      setState('work', 'ВЫДАЧА .OVPN', 'Отправляем файл вам…');
-      markStep('give', 'active');
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = filename;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 8000);
-      await sleep(420);
-      markStep('give', 'done');
+      if (r.need_admin) {
+        markStep('client', 'fail');
+        showActionBlock('admin', { platform: r.platform });
+        setState('off', 'НУЖНЫ ПРАВА', 'Туннель создаётся с правами администратора — нажмите кнопку ниже и подтвердите вопрос Windows.');
+        savePending(srv.id);
+        return;
+      }
+      if (r.need_install) {
+        showActionBlock('install', r);
+        setState('off', 'НУЖЕН КЛИЕНТ', 'Один раз поставьте OpenVPN — дальше панель подключает всё сама. Линия сохранена и подключится автоматически.');
+        savePending(srv.id);
+        return;
+      }
+      if (r.error) throw new Error(r.error);
+
+      /* 4 — подъём туннеля: ждём, пока OpenVPN подтвердит соединение */
+      S.vpn.state = (r.already && r.state) ? r.state : 'connecting';
+      if (S.vpn.state !== 'connected') {
+        markStep('tunnel', 'active');
+        setState('work', 'ПОДКЛЮЧЕНИЕ', 'Ждём, пока туннель поднимется…');
+        const fin = await waitForVpn(['connected', 'error', 'idle'], 50000);
+        if (fin !== 'connected') {
+          throw new Error(S.vpn.error || (fin === 'idle' ? 'подключение прервалось' : 'туннель не поднялся'));
+        }
+      }
+      markStep('client', 'done');
+      markStep('tunnel', 'done');
       setProgress(1);
-
-      /* готово */
-      power.classList.remove('working');
-      power.classList.add('ready');
-      const pingTxt = lastMs == null && srv.ping != null ? ` · пинг ${srv.ping} мс (VPN Gate)` : '';
-      setState('ready', 'ЛИНИЯ ГОТОВА',
-        `Конфиг <b>${filename}</b> скачан — ${checkNote}${pingTxt}. Импортируйте его в OpenVPN Connect — и вы в сети. ` +
-        `<a href="#" id="open-guide">Открыть инструкцию</a>`);
-      $('#open-guide')?.addEventListener('click', (e) => { e.preventDefault(); openGuide(); });
-      confettiBurst(power.getBoundingClientRect().left + power.offsetWidth / 2,
-        power.getBoundingClientRect().top + power.offsetHeight / 2);
-      toast(`Линия ${srv.country}: ${checkNote}, конфиг скачан`, 'ok');
-      if (viaSource) toast('UDP-линию нельзя проверить TCP-соединением — взяли данные зеркала', 'info');
+      clearPending();
+      renderConnected(true);
       break;
     }
   } catch (e) {
     power.classList.remove('working');
     resetSteps();
-    setState('off', 'ОФФЛАЙН', `Не вышло: ${e.message}. Нажмите кнопку ещё раз — попробуем другую линию.`);
-    toast(e.message, 'err', 5200);
+    setState('off', 'ОШИБКА', `${e.message}. <a href="#" id="err-log">Показать лог</a>`);
+    $('#err-log')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const tail = (S.vpn.log_tail || []).slice(-4).join(' · ');
+      toast(tail ? `лог: ${tail.slice(0, 180)}` : 'лог пока пуст', 'info', 9000);
+    });
+    toast(e.message, 'err', 6000);
   } finally {
     S.busy = false;
     power.disabled = false;
+    if (S.vpn.state === 'connected') renderConnected(false);
   }
 }
 
@@ -798,6 +1078,18 @@ function bindUI() {
   $('#guide-dl').addEventListener('click', downloadSelected);
   $('#btn-probe-all').addEventListener('click', probeAll);
 
+  $('#ab-primary').addEventListener('click', (e) => actionPrimary(e.currentTarget));
+  $('#ab-secondary').addEventListener('click', (e) => actionPrimary(e.currentTarget));
+  $('#ab-copy').addEventListener('click', async () => {
+    const t = $('#ab-cmd-text').textContent;
+    try {
+      await navigator.clipboard.writeText(t);
+      toast('Команда скопирована', 'ok');
+    } catch {
+      toast(`Скопируйте вручную: ${t}`, 'info', 7000);
+    }
+  });
+
   $('#q').addEventListener('input', (e) => { S.filters.q = e.target.value; renderList(); });
   $('#f-country').addEventListener('change', (e) => { S.filters.country = e.target.value; renderList(); });
   $('#sort').addEventListener('change', (e) => { S.filters.sort = e.target.value; renderList(); });
@@ -872,8 +1164,15 @@ async function boot() {
     refreshListSub();
     fillCountrySelect();
     renderList();
-    setState('off', 'ОФФЛАЙН', 'Нажмите кнопку — подберём живую линию, проверим её и выдадим конфиг&nbsp;.ovpn');
+    setState('off', 'ОФФЛАЙН', 'Нажмите кнопку — подберём живую линию, проверим её и поднимем настоящий туннель');
     autoProbeTop(12);
+
+    /* состояние VPN и автопродолжение прерванного подключения */
+    await pollVpnStatus();
+    refreshPowerState();
+    setInterval(pollVpnStatus, 2000);
+    setInterval(() => { if (S.vpn.state === 'connected') updateTunnelCard(); }, 1000);
+    resumePending();
   } catch (e) {
     setState('off', 'НЕТ ДАННЫХ', 'Не удалось получить список линий. Обновите страницу.');
     toast(`Список недоступен: ${e.message}`, 'err', 6000);

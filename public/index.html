@@ -61,7 +61,7 @@
 
     <div class="state-block">
       <div class="state-title" id="state-title">ОФФЛАЙН</div>
-      <div class="state-sub" id="state-sub">Нажмите кнопку — подберём живую линию, проверим её и выдадим конфиг&nbsp;.ovpn</div>
+      <div class="state-sub" id="state-sub">Нажмите кнопку — подберём живую линию, проверим её и поднимем настоящий туннель</div>
     </div>
 
     <div class="power-wrap">
@@ -79,9 +79,33 @@
     <ol class="steps" id="steps">
       <li data-step="pick"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Подбор линии</span></li>
       <li data-step="check"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Проверка линии</span></li>
-      <li data-step="pack"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Сборка конфига</span></li>
-      <li data-step="give"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Выдача .ovpn</span></li>
+      <li data-step="client"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Клиент OpenVPN</span></li>
+      <li data-step="tunnel"><i><svg class="ic"><use href="#i-check"/></svg></i><span>Поднятие туннеля</span></li>
     </ol>
+
+    <!-- блок действий: установка клиента / права администратора -->
+    <div class="action-block" id="action-block" hidden>
+      <div class="ab-title" id="ab-title">Один раз — и VPN работает</div>
+      <div class="ab-text" id="ab-text"></div>
+      <div class="ab-cmd" id="ab-cmd" hidden>
+        <code id="ab-cmd-text"></code>
+        <button class="act-btn" id="ab-copy" type="button" title="Скопировать">
+          <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>
+        </button>
+      </div>
+      <div class="ab-actions">
+        <button class="btn gold sm" id="ab-primary" type="button"></button>
+        <button class="btn ghost sm" id="ab-secondary" type="button" hidden>Скачать .ovpn вручную</button>
+      </div>
+    </div>
+
+    <!-- карточка активного туннеля -->
+    <div class="tunnel-card" id="tunnel-card" hidden>
+      <div class="tc-row"><span>Выходной IP</span><b id="tc-exit">—</b></div>
+      <div class="tc-row"><span>Адрес туннеля</span><b id="tc-tun">—</b></div>
+      <div class="tc-row"><span>В сети</span><b id="tc-uptime">—</b></div>
+      <div class="tc-row"><span>Трафик</span><b id="tc-bytes">—</b></div>
+    </div>
 
     <div class="picked" id="picked">
       <div class="picked-empty" id="picked-empty">Линия не выбрана</div>
@@ -103,7 +127,7 @@
         <svg class="ic" aria-hidden="true"><use href="#i-download"/></svg>Скачать .ovpn
       </button>
       <button class="btn ghost" id="btn-guide" type="button">
-        <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>Инструкция
+        <svg class="ic" aria-hidden="true"><use href="#i-book"/></svg>Справка
       </button>
     </div>
 
@@ -211,7 +235,7 @@
   <div class="backdrop" data-close></div>
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="guide-title">
     <div class="sheet-head">
-      <h3 id="guide-title">Подключение за 3 шага</h3>
+      <h3 id="guide-title">Справка: подключение вручную</h3>
       <button class="icon-btn" data-close type="button" aria-label="Закрыть">
         <svg class="ic" aria-hidden="true"><use href="#i-x"/></svg>
       </button>

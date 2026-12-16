@@ -16,6 +16,8 @@ const path = require('path');
 const net = require('net');
 const tls = require('tls');
 const crypto = require('crypto');
+const os = require('os');
+const { spawn, execFile } = require('child_process');
 
 /* В некоторых средах (корпоративные/песочные прокси) TLS-трафик перехватывается
    собственным CA, который лежит в системном сторе, но отсутствует в собранном
@@ -126,6 +128,382 @@ const state = {
   probe: { available: false, reason: 'проверка сети ещё не выполнена', checked_at: null },
 };
 
+/* ───────────────────── VPN-менеджер: реальный туннель ─────────────────────
+   Панель не «выдаёт файл», а управляет настоящим подключением: сама находит
+   (и при необходимости ставит) клиент OpenVPN, запускает его с конфигом
+   выбранной линии, следит за логом через management-интерфейс и показывает
+   состояние туннеля, адреса и трафик. Клиент и маршруты — привилегия ОС,
+   поэтому от администратора требуются один раз понятные шаги. */
+
+const IS_WIN = process.platform === 'win32';
+const VPN = {
+  state: 'idle',            // idle | installing | connecting | connected | error
+  proc: null,
+  mgmt: null,
+  mgmtPort: null,
+  serverId: null,
+  lines: [],                // кольцевой буфер лога openvpn
+  startedAt: null,
+  connectStartedAt: null,
+  tunnelIp: null,
+  remoteIp: null,
+  rx: 0,
+  tx: 0,
+  exitIp: null,
+  originalIp: null,
+  error: null,
+  _elevated: null,
+  _stopping: false,
+  _timeout: null,
+  _reapTimer: null,
+};
+const LOG_MAX = 400;
+
+function vpnLog(line) {
+  const s = String(line).replace(/\x1b\[[0-9;]*m/g, '').trimEnd();
+  if (!s) return;
+  VPN.lines.push(s);
+  if (VPN.lines.length > LOG_MAX) VPN.lines.splice(0, VPN.lines.length - LOG_MAX);
+  if (VPN.state === 'connecting') {
+    if (/Initialization Sequence Completed/i.test(s)) markVpnConnected();
+    if (/AUTH_FAILED|TLS handshake failed|Cannot resolve host address|FATAL:|Cannot assign requested address|ERROR: Cannot/i.test(s)) {
+      VPN.error = s.slice(0, 200);
+    }
+  }
+}
+
+function resetVpnFields() {
+  clearTimeout(VPN._timeout);
+  VPN.startedAt = null;
+  VPN.connectStartedAt = null;
+  VPN.tunnelIp = null;
+  VPN.remoteIp = null;
+  VPN.rx = 0;
+  VPN.tx = 0;
+  VPN.error = null;
+  VPN._stopping = false;
+}
+
+function markVpnConnected() {
+  if (VPN.state !== 'connecting') return;
+  clearTimeout(VPN._timeout);
+  VPN.state = 'connected';
+  VPN.startedAt = Date.now();
+  vpnLog('✓ туннель поднят, линия активна');
+  fetchPublicIp().then((ip) => { if (ip) VPN.exitIp = ip; });
+}
+
+function findOpenVpn() {
+  const names = IS_WIN ? ['openvpn.exe'] : ['openvpn'];
+  const dirs = IS_WIN
+    ? [
+        process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'OpenVPN', 'bin') : null,
+        process.env['ProgramFiles(x86)'] ? path.join(process.env['ProgramFiles(x86)'], 'OpenVPN', 'bin') : null,
+        'C:\\Program Files\\OpenVPN\\bin',
+        'C:\\Program Files (x86)\\OpenVPN\\bin',
+      ].filter(Boolean)
+    : ['/usr/sbin', '/usr/local/sbin', '/usr/bin', '/usr/local/bin', '/sbin'];
+  const candidates = [...dirs.map((d) => names.map((n) => path.join(d, n))),
+    ...(process.env.PATH || '').split(path.delimiter).flatMap((d) => names.map((n) => path.join(d, n)))];
+  for (const p of candidates) {
+    try { if (p && fs.existsSync(p)) return p; } catch { /* пропускаем */ }
+  }
+  return null;
+}
+
+async function checkElevated() {
+  if (!IS_WIN) {
+    VPN._elevated = typeof process.getuid === 'function' && process.getuid() === 0;
+    return VPN._elevated;
+  }
+  if (VPN._elevated != null) return VPN._elevated;
+  // каноничная проверка токена; net session на части редакций Windows врёт
+  return new Promise((resolve) => {
+    const ps = "(New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole('Administrators')";
+    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { timeout: 8000 }, (err, stdout) => {
+      if (!err && stdout) { VPN._elevated = stdout.trim() === 'True'; resolve(VPN._elevated); return; }
+      execFile('net', ['session'], (e2) => { VPN._elevated = !e2; resolve(VPN._elevated); });
+    });
+  });
+}
+
+async function fetchPublicIp() {
+  try {
+    const t = (await httpsGet('https://api.ipify.org', {}, 5000)).trim();
+    return /^\d{1,3}(\.\d{1,3}){3}$/.test(t) ? t : null;
+  } catch { return null; }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => {
+      const p = s.address().port;
+      s.close(() => resolve(p));
+    });
+  });
+}
+
+function connectMgmt(port) {
+  let buf = '';
+  let attempt = 0;
+  const tryOnce = () => {
+    if (VPN.state !== 'connecting' && VPN.state !== 'connected') return;
+    if (VPN.mgmt) return;
+    const s = net.connect(port, '127.0.0.1');
+    s.setTimeout(3000);
+    s.on('connect', () => {
+      VPN.mgmt = s;
+      vpnLog('management: подключён');
+      try { s.write('state\n'); } catch { /* закрыт */ }
+    });
+    s.on('data', (d) => {
+      buf += d.toString();
+      let idx;
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line || line.startsWith('>')) continue;
+        if (line.startsWith('ENTER PASSWORD')) { try { s.write('\n'); } catch {} continue; }
+        if (line.startsWith('SUCCESS:')) continue;
+        if (line.startsWith('CONNECTED,SUCCESS')) {
+          const f = line.split(',');
+          if (f[3]) VPN.tunnelIp = f[3];
+          if (f[4]) VPN.remoteIp = f[4];
+          if (f[5] != null) VPN.rx = Number(f[5]) || 0;
+          if (f[6] != null) VPN.tx = Number(f[6]) || 0;
+          markVpnConnected();
+        }
+      }
+    });
+    const drop = () => {
+      if (VPN.mgmt === s) VPN.mgmt = null;
+      try { s.destroy(); } catch { /* уже закрыт */ }
+      attempt += 1;
+      if (attempt < 40 && (VPN.state === 'connecting' || VPN.state === 'connected')) {
+        setTimeout(tryOnce, 800);
+      }
+    };
+    s.on('error', drop);
+    s.on('timeout', drop);
+    s.on('close', () => { if (VPN.mgmt === s) VPN.mgmt = null; });
+  };
+  tryOnce();
+}
+
+async function vpnStatus() {
+  if (VPN.mgmt && VPN.state === 'connected') {
+    try { VPN.mgmt.write('state\n'); } catch { /* сокет умер */ }
+  }
+  await checkElevated();
+  const bin = findOpenVpn();
+  return {
+    state: VPN.state,
+    client: { found: !!bin, path: bin },
+    elevated: !!VPN._elevated,
+    platform: process.platform,
+    server: VPN.serverId ? (state.light.find((r) => r.id === VPN.serverId) || null) : null,
+    uptime_s: VPN.startedAt ? Math.round((Date.now() - VPN.startedAt) / 1000) : null,
+    tunnel_ip: VPN.tunnelIp,
+    remote_ip: VPN.remoteIp,
+    rx: VPN.rx,
+    tx: VPN.tx,
+    exit_ip: VPN.exitIp,
+    original_ip: VPN.originalIp,
+    exit_changed: !!(VPN.exitIp && VPN.originalIp && VPN.exitIp !== VPN.originalIp),
+    error: VPN.error,
+    log_tail: VPN.lines.slice(-12),
+  };
+}
+
+async function vpnConnect(id) {
+  if (VPN.state === 'connecting' || VPN.state === 'connected') return { already: true, state: VPN.state };
+  if (VPN.state === 'installing') return { installing: true };
+  const rec = state.light.find((r) => r.id === id);
+  const full = state.byId.get(id);
+  if (!rec || !full) return { error: 'неизвестная линия' };
+
+  VPN.error = null;
+  await checkElevated();
+  const bin = findOpenVpn();
+
+  // порядок проверок: на Windows сначала права (и установка, и туннель — от админа),
+  // затем наличие клиента; на Linux/macOS — сначала клиент, потом root
+  if (IS_WIN && !VPN._elevated) return { need_admin: true, platform: process.platform };
+  if (!bin) {
+    return {
+      need_install: true,
+      platform: process.platform,
+      elevated: !!VPN._elevated,
+      winget: 'winget install -e --id OpenVPN.OpenVPN --accept-source-agreements --accept-package-agreements',
+      apt: 'sudo apt install openvpn',
+      brew: 'brew install --cask openvpn',
+    };
+  }
+  if (!IS_WIN && !VPN._elevated) return { need_admin: true, platform: process.platform };
+
+  const raw = Buffer.from(full.raw.openvpn_config_base64, 'base64');
+  const cfgPath = path.join(os.tmpdir(), `morozy-${rec.ip.replace(/\./g, '_')}.ovpn`);
+  try { fs.writeFileSync(cfgPath, raw); } catch (e) { return { error: `не удалось записать конфиг: ${e.message}` }; }
+
+  VPN.serverId = id;
+  VPN.state = 'connecting';
+  VPN.connectStartedAt = Date.now();
+  VPN._stopping = false;
+  VPN.lines = [];
+  vpnLog(`линия: ${rec.country} · ${rec.ip}:${rec.port} (${rec.proto})`);
+
+  let proc;
+  try {
+    const mgmtPort = await freePort();
+    proc = spawn(bin, ['--config', cfgPath, '--management', '127.0.0.1', String(mgmtPort), '--verb', '3'], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    VPN.mgmtPort = mgmtPort;
+  } catch (e) {
+    VPN.state = 'error';
+    VPN.error = `не удалось запустить OpenVPN: ${e.message}`;
+    return { error: VPN.error };
+  }
+  VPN.proc = proc;
+
+  proc.stdout.on('data', (d) => String(d).split(/\r?\n/).forEach(vpnLog));
+  proc.stderr.on('data', (d) => String(d).split(/\r?\n/).forEach(vpnLog));
+  proc.on('error', (e) => { vpnLog(`ошибка запуска: ${e.message}`); });
+  proc.on('exit', (code, sig) => {
+    vpnLog(`openvpn завершён (код ${code}, сигнал ${sig || '—'})`);
+    const wasStopping = VPN._stopping;
+    VPN.proc = null;
+    if (VPN.mgmt) { try { VPN.mgmt.destroy(); } catch {} VPN.mgmt = null; }
+    if (wasStopping) { VPN.state = 'idle'; resetVpnFields(); return; }
+    if (VPN.state === 'connected' || VPN.state === 'connecting') {
+      if (code === 0 || sig) { VPN.state = 'idle'; resetVpnFields(); }
+      else {
+        VPN.state = 'error';
+        const tail = VPN.lines.filter((l) => /error|fatal|failed|refused/i.test(l)).pop();
+        VPN.error = (tail || VPN.error || `OpenVPN завершился с кодом ${code}`).slice(0, 200);
+      }
+    }
+  });
+
+  connectMgmt(VPN.mgmtPort);
+  VPN._timeout = setTimeout(() => {
+    if (VPN.state !== 'connecting') return;
+    VPN.state = 'error';
+    const tail = VPN.lines.filter((l) => /error|fatal|failed|timeout/i.test(l)).pop();
+    VPN.error = (tail || 'нет ответа от линии за 40 секунд').slice(0, 200);
+    VPN._stopping = true;
+    try { proc.kill(); } catch { /* уже умер */ }
+    setTimeout(() => { VPN._stopping = false; }, 500);
+  }, 40000);
+
+  return { ok: true, state: VPN.state };
+}
+
+async function vpnDisconnect() {
+  if (VPN.state === 'idle') return { ok: true };
+  VPN._stopping = true;
+  if (VPN.mgmt) { try { VPN.mgmt.write('signal SIGTERM\n'); } catch { /* закрыт */ } }
+  if (VPN.proc) { try { VPN.proc.kill(); } catch { /* уже умер */ } }
+  const t0 = Date.now();
+  while (VPN.proc && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 120));
+  if (VPN.proc) { try { VPN.proc.kill('SIGKILL'); } catch { /* уже умер */ } VPN.proc = null; }
+  if (VPN.mgmt) { try { VPN.mgmt.destroy(); } catch {} VPN.mgmt = null; }
+  vpnLog('✗ туннель отключён');
+  VPN.state = 'idle';
+  resetVpnFields();
+  return { ok: true };
+}
+
+async function vpnInstall() {
+  if (!IS_WIN) return { error: 'автоустановка поддерживается только на Windows' };
+  await checkElevated();
+  if (!VPN._elevated) return { need_admin: true };
+  if (VPN.state === 'installing') return { installing: true };
+  if (findOpenVpn()) return { ok: true, already: true };
+
+  VPN.state = 'installing';
+  VPN.error = null;
+  VPN.lines = [];
+  vpnLog('ставим OpenVPN через winget…');
+
+  let ps;
+  try {
+    ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+      'winget install -e --id OpenVPN.OpenVPN --accept-source-agreements --accept-package-agreements --disable-interactivity'],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    VPN.state = 'error';
+    VPN.error = `не удалось запустить установку: ${e.message}`;
+    return { error: VPN.error };
+  }
+  ps.stdout.on('data', (d) => String(d).split(/\r?\n/).forEach(vpnLog));
+  ps.stderr.on('data', (d) => String(d).split(/\r?\n/).forEach(vpnLog));
+  ps.on('error', (e) => vpnLog(`winget: ${e.message}`));
+  ps.on('exit', (code) => {
+    vpnLog(`winget завершён (код ${code})`);
+    if (findOpenVpn()) { VPN.state = 'idle'; return; }
+    // клиент ставится с задержкой — ждём появления бинаря
+    const t0 = Date.now();
+    clearInterval(VPN._reapTimer);
+    VPN._reapTimer = setInterval(() => {
+      if (findOpenVpn()) {
+        clearInterval(VPN._reapTimer);
+        VPN._reapTimer = null;
+        vpnLog('✓ OpenVPN установлен');
+        if (VPN.state === 'installing') VPN.state = 'idle';
+      } else if (Date.now() - t0 > 180000) {
+        clearInterval(VPN._reapTimer);
+        VPN._reapTimer = null;
+        VPN.state = 'error';
+        VPN.error = 'установка не завершилась за 3 минуты — проверьте winget или поставьте клиент вручную';
+      }
+    }, 2000);
+  });
+  return { ok: true, started: true };
+}
+
+async function vpnElevate() {
+  if (!IS_WIN) return { error: 'автоповышение прав доступно только на Windows — запустите сервер от root' };
+  await checkElevated();
+  if (VPN._elevated) return { ok: true, already: true };
+
+  const marker = path.join(DATA_DIR, '.elevated');
+  try { fs.unlinkSync(marker); } catch { /* не было */ }
+
+  const arg = `/c cd /d "${ROOT}" && set "PORT=${PORT}" && node server.js`;
+  let ps;
+  try {
+    ps = spawn('powershell.exe', ['-NoProfile', '-Command',
+      `Start-Process -FilePath 'cmd.exe' -ArgumentList '${arg.replace(/'/g, "''")}' -Verb RunAs -PassThru | Out-Null`],
+    { windowsHide: true, stdio: 'ignore', detached: true });
+  } catch (e) {
+    return { error: `не удалось запросить права: ${e.message}` };
+  }
+  ps.on('error', () => { /* обработан ниже таймаутом */ });
+  ps.unref();
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; clearInterval(iv); clearTimeout(to); resolve(v); };
+    const iv = setInterval(() => {
+      try {
+        const st = fs.statSync(marker);
+        if (Date.now() - st.mtimeMs < 120000) {
+          done({ ok: true, restarting: true });
+          setTimeout(() => process.exit(0), 900);   // отдаём ответ и уступаем порт новой копии
+        }
+      } catch { /* маркера ещё нет */ }
+    }, 400);
+    ps.on('exit', (code) => {
+      if (code && code !== 0) done({ cancelled: true, error: 'запрос прав отклонён (UAC)' });
+    });
+    const to = setTimeout(() => done({ cancelled: true, error: 'права не получены за 45 секунд' }), 45000);
+  });
+}
+
 function parseConfigText(text) {
   const protoM = text.match(/^\s*proto\s+(\S+)/m);
   const remoteM = text.match(/^\s*remote\s+(\S+)\s+(\d+)/m);
@@ -201,6 +579,15 @@ async function refreshFromMirror() {
 }
 
 function loadInitialData() {
+  // маркер новой копии процесса (нужен для смены прав на Windows)
+  if (IS_WIN) {
+    try { fs.writeFileSync(path.join(DATA_DIR, '.elevated'), String(Date.now())); } catch { /* нет прав на запись — не критично */ }
+  }
+  // запоминаем исходный IP — после подключения сравним и покажем, что он сменился
+  fetchPublicIp().then((ip) => {
+    if (ip) { VPN.originalIp = ip; console.log('[vpn] исходный IP:', ip); }
+  });
+
   // 1) живое зеркало → 2) локальный кеш прошлого запуска → 3) снимок из репозитория
   try {
     const c = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf8'));
@@ -443,6 +830,32 @@ const server = http.createServer(async (req, res) => {
         ok: true, source: state.source, count: state.count,
         updated_at: state.updated_at, uptime_s: Math.round(process.uptime()),
       });
+      return;
+    }
+
+    /* ── управление настоящим VPN-подключением ── */
+    if (p === '/api/vpn/status' && req.method === 'GET') {
+      sendJson(res, 200, await vpnStatus());
+      return;
+    }
+    if (p === '/api/vpn/connect' && req.method === 'POST') {
+      const body = await readBody(req);
+      let id;
+      try { id = JSON.parse(body).id; } catch { id = null; }
+      if (typeof id !== 'string') { sendJson(res, 400, { error: 'id ожидается' }); return; }
+      sendJson(res, 200, await vpnConnect(id));
+      return;
+    }
+    if (p === '/api/vpn/disconnect' && req.method === 'POST') {
+      sendJson(res, 200, await vpnDisconnect());
+      return;
+    }
+    if (p === '/api/vpn/install' && req.method === 'POST') {
+      sendJson(res, 200, await vpnInstall());
+      return;
+    }
+    if (p === '/api/vpn/elevate' && req.method === 'POST') {
+      sendJson(res, 200, await vpnElevate());
       return;
     }
 
